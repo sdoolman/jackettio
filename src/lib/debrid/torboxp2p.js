@@ -3,12 +3,28 @@ import { ERROR } from './const.js';
 
 const API_BASE = 'https://api.torbox.app/v1/api';
 
+// Per-user cooldown tracking (keyed by email/token hash) so once TorBox reports
+// a 429 COOLDOWN_LIMIT (or /user/me reports cooldown_until), we immediately
+// fall back to native P2P streams instead of serving broken TorBox download URLs.
+const cooldownByUser = new Map(); // userKey -> { untilMs: number, checkedAt: number }
+const USER_CHECK_TTL_MS = 5 * 60 * 1000; // re-check /user/me at most every 5 min
+
+function formatRemaining(untilMs) {
+  const diffMs = Math.max(0, untilMs - Date.now());
+  const totalMins = Math.ceil(diffMs / 60000);
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (hours > 0 && mins > 0) return `${hours}h ${mins}m`;
+  if (hours > 0) return `${hours}h`;
+  return `${Math.max(1, mins)}m`;
+}
+
 /**
  * Combined Torbox+P2P provider:
- * - Cached torrents → served via Torbox CDN
- * - Uncached torrents → served as native P2P infoHash streams
+ * - Cached torrents (when Torbox slot available, or already in user's mylist) → served via Torbox CDN
+ * - Uncached torrents OR when Torbox is on free-tier cooldown → served as native P2P infoHash streams
  *
- * This protects free-tier Torbox slots: uncached titles never consume a slot.
+ * This protects free-tier Torbox slots and guarantees playback never breaks during 24h cooldowns.
  */
 export default class TorboxP2P {
   static id = 'torboxp2p';
@@ -44,21 +60,98 @@ export default class TorboxP2P {
     this.shortName = TorboxP2P.shortName;
   }
 
+  #userKey() {
+    return this.#email || this.#refreshToken || 'default';
+  }
+
+  #recordCooldown(untilIso) {
+    const parsed = Date.parse(untilIso);
+    if (!Number.isNaN(parsed) && parsed > Date.now()) {
+      cooldownByUser.set(this.#userKey(), { untilMs: parsed, checkedAt: Date.now() });
+      console.log(`TorboxP2P: recorded cooldown until ${new Date(parsed).toISOString()}`);
+    }
+  }
+
+  async #getCooldownUntilMs() {
+    const key = this.#userKey();
+    const cached = cooldownByUser.get(key);
+    const now = Date.now();
+
+    if (cached && cached.untilMs > now) {
+      return cached.untilMs;
+    }
+
+    if (cached && (now - cached.checkedAt) < USER_CHECK_TTL_MS) {
+      return 0;
+    }
+
+    // Proactively check /user/me for cooldown_until
+    try {
+      const res = await this.#request('GET', '/user/me?settings=false');
+      const userData = res?.data || {};
+      const cd = userData.cooldown_until;
+      const parsed = cd ? Date.parse(cd) : 0;
+      if (parsed && !Number.isNaN(parsed) && parsed > now) {
+        cooldownByUser.set(key, { untilMs: parsed, checkedAt: now });
+        return parsed;
+      }
+      cooldownByUser.set(key, { untilMs: 0, checkedAt: now });
+    } catch (err) {
+      console.error('TorboxP2P: /user/me check failed:', err.message);
+    }
+
+    return 0;
+  }
+
   async getUserHash() {
     const { createHash } = await import('crypto');
     return createHash('md5').update(this.#refreshToken || this.#email).digest('hex');
   }
 
   /**
-   * Returns all torrents as "cached" from this provider's perspective —
-   * Jackettio will split them into isCached / uncached based on our check below.
-   * We mark each torrent with p2pFallback=true if NOT cached on Torbox.
+   * Splits torrents between TorBox CDN and native P2P fallback:
+   * - If TorBox is on cooldown: only torrents already in user's mylist use TorBox CDN;
+   *   everything else falls back to native P2P with a clear infoText indicator.
+   * - If TorBox is available: cached torrents use TorBox CDN, uncached use P2P.
    */
   async getTorrentsCached(torrents, isValidCachedFiles) {
     const hashList = torrents.map(t => t.infos?.infoHash).filter(Boolean);
     if (!hashList.length) return [];
 
-    // Query Torbox cache in batches of 50
+    const cooldownUntilMs = await this.#getCooldownUntilMs();
+    const inCooldown = cooldownUntilMs > Date.now();
+
+    // If on cooldown, fetch user's mylist so already-added torrents still play via CDN
+    const mylistHashes = new Set();
+    if (inCooldown) {
+      try {
+        const listRes = await this.#request('GET', '/torrents/mylist');
+        for (const item of (listRes?.data || [])) {
+          if (item.hash && item.download_finished) {
+            mylistHashes.add(item.hash.toLowerCase());
+          }
+        }
+      } catch (err) {
+        console.error('TorboxP2P: mylist check failed during cooldown:', err.message);
+      }
+
+      const remaining = formatRemaining(cooldownUntilMs);
+      const result = [];
+      for (const torrent of torrents) {
+        const hash = torrent.infos?.infoHash?.toLowerCase();
+        if (hash && mylistHashes.has(hash)) {
+          torrent.p2pFallback = false;
+          result.push(torrent);
+        } else {
+          torrent.p2pFallback = true;
+          torrent.infoText = `TorBox cooldown (${remaining} left) · Streaming via P2P`;
+          result.push(torrent);
+        }
+      }
+      return result;
+    }
+
+    // Not on cooldown: query Torbox cache in batches of 50
     const chunks = [];
     for (let i = 0; i < hashList.length; i += 50) {
       chunks.push(hashList.slice(i, i + 50));
@@ -76,7 +169,6 @@ export default class TorboxP2P {
       }
     }
 
-    // Split: tag cached vs p2p-fallback
     const cachedTorrents = [];
     for (const torrent of torrents) {
       const hash = torrent.infos?.infoHash?.toLowerCase();
@@ -95,12 +187,9 @@ export default class TorboxP2P {
           cachedTorrents.push(torrent);
         }
       }
-      // Uncached torrents are NOT added here — Jackettio's getTorrents will
-      // keep them in uncachedTorrents and pass through to the stream renderer
-      // where we detect p2pFallback is undefined (falsy) for them.
     }
 
-    // Tag all uncached torrents as p2p fallback so the stream renderer knows
+    // Tag all uncached torrents as p2p fallback so the stream renderer uses native infoHash
     for (const torrent of torrents) {
       if (!cachedTorrents.includes(torrent)) {
         torrent.p2pFallback = true;
@@ -111,7 +200,6 @@ export default class TorboxP2P {
   }
 
   async getProgressTorrents(torrents) {
-    // Only meaningful for Torbox-cached torrents; P2P ones have no progress
     try {
       const res = await this.#request('GET', '/torrents/mylist');
       return (res?.data || []).reduce((acc, t) => {
@@ -135,28 +223,38 @@ export default class TorboxP2P {
   }
 
   async getFilesFromMagnet(magnet, infoHash) {
-    // Check cache again at download time to be safe
-    const check = await this.#request('GET', `/torrents/checkcached?hash=${infoHash}&format=object`);
-    const isCached = check?.data && (check.data[infoHash] || check.data[infoHash.toLowerCase()]);
-
-    if (!isCached) {
-      // Return a P2P-style file object — stream renderer will detect this
-      return [{ name: infoHash, size: 0, infoHash, url: magnet, link: magnet, p2pFallback: true }];
-    }
-
-    // Cached — proceed via Torbox
+    // Check if already in user's mylist first (works even during cooldown!)
     let torrent = await this.#findTorrentByHash(infoHash);
 
     if (!torrent) {
+      // Check cache before consuming a TorBox slot
+      const check = await this.#request('GET', `/torrents/checkcached?hash=${infoHash}&format=object`);
+      const isCached = check?.data && (check.data[infoHash] || check.data[infoHash.toLowerCase()]);
+
+      if (!isCached) {
+        return [{ name: infoHash, size: 0, infoHash, url: magnet, link: magnet, p2pFallback: true }];
+      }
+
       const body = new FormData();
       body.append('magnet', magnet);
       body.append('seed', '1');
       body.append('allow_zip', 'true');
       await this.#request('POST', '/torrents/createtorrent', { body });
-      torrent = await this.#findTorrentByHash(infoHash);
     }
 
-    if (!torrent || !torrent.files) {
+    // Poll until TorBox has populated the torrent's file list (up to 30s)
+    const MAX_WAIT_MS = 30000;
+    const POLL_INTERVAL_MS = 2000;
+    const deadline = Date.now() + MAX_WAIT_MS;
+    while (Date.now() < deadline) {
+      torrent = await this.#findTorrentByHash(infoHash);
+      if (torrent && torrent.files && torrent.files.length > 0) {
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
+    }
+
+    if (!torrent || !torrent.files || torrent.files.length === 0) {
       throw new Error(ERROR.NOT_READY);
     }
 
@@ -171,7 +269,6 @@ export default class TorboxP2P {
   }
 
   async getDownload(file) {
-    // P2P fallback files return their magnet/url directly
     if (file.p2pFallback) {
       return file.url || file.link || `magnet:?xt=urn:btih:${file.infoHash}`;
     }
@@ -206,6 +303,16 @@ export default class TorboxP2P {
 
     if (!res.ok && res.status !== 404 && res.status !== 400) {
       const errText = await res.text().catch(() => '');
+      if (res.status === 429) {
+        try {
+          const parsed = JSON.parse(errText);
+          if (parsed?.error === 'COOLDOWN_LIMIT' && parsed?.data?.cooldown_until) {
+            this.#recordCooldown(parsed.data.cooldown_until);
+          }
+        } catch {
+          // ignore JSON parse failure
+        }
+      }
       throw new Error(`Torbox API HTTP ${res.status}: ${errText}`);
     }
 

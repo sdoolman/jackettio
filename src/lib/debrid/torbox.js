@@ -143,28 +143,38 @@ export default class Torbox {
   }
 
   async getFilesFromMagnet(magnet, infoHash) {
-    // 1. Safety check: ensure the torrent is cached to protect the user's free slot
-    const check = await this.#request('GET', `/torrents/checkcached?hash=${infoHash}&format=object`);
-    const isCached = check?.data && (check.data[infoHash] || check.data[infoHash.toLowerCase()]);
-    if (!isCached) {
-      throw new Error('Torbox: Torrent not cached. Skipping to prevent consuming uncached download slot.');
-    }
-
-    // 2. Check if already in user's mylist
+    // 1. Check if already in user's mylist (cache may already know it's ready)
     let torrent = await this.#findTorrentByHash(infoHash);
 
-    // 3. If not in list, add it via createtorrent
+    // 2. If not in list, add it via createtorrent
     if (!torrent) {
+      // Safety check: ensure the torrent is cached to protect the user's free slot
+      const check = await this.#request('GET', `/torrents/checkcached?hash=${infoHash}&format=object`);
+      const isCached = check?.data && (check.data[infoHash] || check.data[infoHash.toLowerCase()]);
+      if (!isCached) {
+        throw new Error('Torbox: Torrent not cached. Skipping to prevent consuming uncached download slot.');
+      }
+
       const body = new FormData();
       body.append('magnet', magnet);
       body.append('seed', '1');
       body.append('allow_zip', 'true');
-
       await this.#request('POST', '/torrents/createtorrent', { body });
-      torrent = await this.#findTorrentByHash(infoHash);
     }
 
-    if (!torrent || !torrent.files) {
+    // 3. Poll until TorBox has populated the torrent's file list (up to 30s)
+    const MAX_WAIT_MS = 30000;
+    const POLL_INTERVAL_MS = 2000;
+    const deadline = Date.now() + MAX_WAIT_MS;
+    while (Date.now() < deadline) {
+      torrent = await this.#findTorrentByHash(infoHash);
+      if (torrent && torrent.files && torrent.files.length > 0) {
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
+    }
+
+    if (!torrent || !torrent.files || torrent.files.length === 0) {
       throw new Error(ERROR.NOT_READY);
     }
 
