@@ -1,3 +1,4 @@
+// Modified by sdoolman (feature/p2p-provider): added P2P and TorBox+P2P provider support.
 import pLimit from 'p-limit';
 import {parseWords, numberPad, sortBy, bytesToSize, wait, promiseTimeout} from './util.js';
 import config from './config.js';

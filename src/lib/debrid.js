@@ -1,3 +1,4 @@
+// Modified by sdoolman (feature/p2p-provider): added P2P and TorBox+P2P provider support.
 import p2p from "./debrid/p2p.js";
 // torbox.js is kept as auth utility imported by torboxp2p.js
 import torboxp2p from "./debrid/torboxp2p.js";

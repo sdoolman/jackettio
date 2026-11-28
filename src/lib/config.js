@@ -1,3 +1,4 @@
+// Modified by sdoolman (feature/p2p-provider): added P2P and TorBox+P2P provider support.
 export default {
   // Server port
   port: parseInt(process.env.PORT || 4000),
