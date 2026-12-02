@@ -243,7 +243,15 @@ async function getTorrents(userConfig, metaInfos, debridInstance){
 
         console.log(`${stremioId} : ${cachedTorrents.length} cached torrents on ${debridInstance.shortName}`);
 
-        torrents = priotizeItems(cachedTorrents.sort(sortBy(...sortCached)), filterLanguage);
+        const readyCached = cachedTorrents.filter(t => !t.p2pFallback);
+        const downloadingFallback = cachedTorrents.filter(t => t.p2pFallback && t.torboxDownloading);
+        const otherFallback = cachedTorrents.filter(t => t.p2pFallback && !t.torboxDownloading);
+
+        torrents = [
+          ...priotizeItems(readyCached.sort(sortBy(...sortCached)), filterLanguage),
+          ...priotizeItems(downloadingFallback.sort(sortBy(...sortCached)), filterLanguage),
+          ...priotizeItems(otherFallback.sort(sortBy(...sortCached)), filterLanguage)
+        ];
 
         if(!userConfig.hideUncached || !debrid.cacheCheckAvailable){
           torrents.push(...priotizeItems(uncachedTorrents.sort(sortBy(...sortUncached)), filterLanguage));

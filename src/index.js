@@ -176,6 +176,7 @@ app.get("/:userConfig/stream/:type/:id.json", limiter, async(req, res) => {
       `${req.hostname == 'localhost' ? 'http' : 'https'}://${req.hostname}`
     );
 
+    res.setHeader('Cache-Control', 'no-store');
     return respond(res, {streams});
 
   }catch(err){

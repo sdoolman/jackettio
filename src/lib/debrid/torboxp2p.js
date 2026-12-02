@@ -165,6 +165,7 @@ export default class TorboxP2P {
           const spd = formatBytesSpeed(myItem.download_speed);
           const dlStats = spd ? `${pct}% · ${spd}` : `${pct}%`;
           torrent.p2pFallback = true;
+          torrent.torboxDownloading = true;
           torrent.infoText = `⬇️ Downloading on TorBox (${dlStats}) · Streaming via P2P`;
           result.push(torrent);
         } else {
@@ -222,7 +223,8 @@ export default class TorboxP2P {
       }
     }
 
-    // Tag all uncached torrents as p2p fallback (or show active TorBox download progress)
+    // Tag all uncached torrents as p2p fallback; keep actively-downloading mylist
+    // torrents in the returned list so they stay visible even when hideUncached=true.
     for (const torrent of torrents) {
       if (!cachedTorrents.includes(torrent)) {
         const hash = torrent.infos?.infoHash?.toLowerCase();
@@ -232,7 +234,9 @@ export default class TorboxP2P {
           const pct = normalizeProgressPercent(myItem);
           const spd = formatBytesSpeed(myItem.download_speed);
           const dlStats = spd ? `${pct}% · ${spd}` : `${pct}%`;
+          torrent.torboxDownloading = true;
           torrent.infoText = `⬇️ Downloading on TorBox (${dlStats}) · Streaming via P2P`;
+          cachedTorrents.push(torrent);
         }
       }
     }
@@ -276,29 +280,39 @@ export default class TorboxP2P {
       const isCached = check?.data && (check.data[infoHash] || check.data[infoHash.toLowerCase()]);
 
       if (!isCached) {
-        return [{ name: infoHash, size: 0, infoHash, url: magnet, link: magnet, p2pFallback: true }];
+        throw new Error(ERROR.NOT_READY);
       }
 
       const body = new FormData();
       body.append('magnet', magnet);
       body.append('seed', '1');
       body.append('allow_zip', 'true');
-      await this.#request('POST', '/torrents/createtorrent', { body });
+      try {
+        await this.#request('POST', '/torrents/createtorrent', { body });
+      } catch (err) {
+        if (err.message && err.message.includes('HTTP 429')) {
+          throw new Error(ERROR.NOT_READY);
+        }
+        throw err;
+      }
+      // Invalidate cached /user/me state so the next stream list immediately reflects any new cooldown
+      cooldownByUser.delete(this.#userKey());
     }
 
-    // Poll until TorBox has populated the torrent's file list (up to 30s)
+    // Poll until TorBox has both populated files AND finished downloading (up to 30s).
+    // If still downloading after 30s, throw NOT_READY so Stremio shows /videos/not_ready.mp4 cleanly.
     const MAX_WAIT_MS = 30000;
     const POLL_INTERVAL_MS = 2000;
     const deadline = Date.now() + MAX_WAIT_MS;
     while (Date.now() < deadline) {
       torrent = await this.#findTorrentByHash(infoHash);
-      if (torrent && torrent.files && torrent.files.length > 0) {
+      if (torrent && torrent.download_finished && torrent.files && torrent.files.length > 0) {
         break;
       }
       await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
     }
 
-    if (!torrent || !torrent.files || torrent.files.length === 0) {
+    if (!torrent || !torrent.download_finished || !torrent.files || torrent.files.length === 0) {
       throw new Error(ERROR.NOT_READY);
     }
 
@@ -307,26 +321,27 @@ export default class TorboxP2P {
       size: file.size,
       id: `${torrent.id}:${file.id}`,
       url: '',
-      ready: torrent.download_finished,
+      ready: true,
       p2pFallback: false
     }));
   }
 
   async getDownload(file) {
-    if (file.p2pFallback) {
-      return file.url || file.link || `magnet:?xt=urn:btih:${file.infoHash}`;
+    if (!file || file.p2pFallback || file.ready === false) {
+      throw new Error(ERROR.NOT_READY);
     }
 
     const [torrentId, fileId] = (file.id || '').split(':');
     if (!torrentId || fileId === undefined) {
-      throw new Error(`Invalid file ID: ${file.id}`);
+      throw new Error(ERROR.NOT_READY);
     }
 
     const token = await this.#getToken();
     const res = await this.#request('GET', `/torrents/requestdl?token=${encodeURIComponent(token)}&torrent_id=${torrentId}&file_id=${fileId}&zip=false`);
 
     if (!res.success || !res.data) {
-      throw new Error(res.detail || ERROR.NOT_READY);
+      console.warn(`TorboxP2P: requestdl not ready (${res.detail || 'unknown'})`);
+      throw new Error(ERROR.NOT_READY);
     }
 
     return res.data;
