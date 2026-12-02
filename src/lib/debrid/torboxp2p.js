@@ -19,6 +19,21 @@ function formatRemaining(untilMs) {
   return `${Math.max(1, mins)}m`;
 }
 
+function formatBytesSpeed(bytesPerSec) {
+  const n = Number(bytesPerSec) || 0;
+  if (n <= 0) return '';
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB/s`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB/s`;
+  return `${n} B/s`;
+}
+
+function normalizeProgressPercent(item) {
+  if (item.download_finished) return 100;
+  const raw = Number(item.progress) || 0;
+  if (raw <= 0) return 0;
+  return raw <= 1 ? Math.round(raw * 100) : Math.min(100, Math.round(raw));
+}
+
 /**
  * Combined Torbox+P2P provider:
  * - Cached torrents (when Torbox slot available, or already in user's mylist) → served via Torbox CDN
@@ -121,26 +136,36 @@ export default class TorboxP2P {
     const cooldownUntilMs = await this.#getCooldownUntilMs();
     const inCooldown = cooldownUntilMs > Date.now();
 
-    // If on cooldown, fetch user's mylist so already-added torrents still play via CDN
-    const mylistHashes = new Set();
-    if (inCooldown) {
-      try {
-        const listRes = await this.#request('GET', '/torrents/mylist');
-        for (const item of (listRes?.data || [])) {
-          if (item.hash && item.download_finished) {
-            mylistHashes.add(item.hash.toLowerCase());
-          }
+    // Always inspect user's mylist so both ready and actively-downloading torrents
+    // get explicit UX status (even during cooldown).
+    const mylistByHash = new Map();
+    try {
+      const listRes = await this.#request('GET', '/torrents/mylist');
+      for (const item of (listRes?.data || [])) {
+        if (item.hash) {
+          mylistByHash.set(item.hash.toLowerCase(), item);
         }
-      } catch (err) {
-        console.error('TorboxP2P: mylist check failed during cooldown:', err.message);
       }
+    } catch (err) {
+      console.error('TorboxP2P: mylist check failed:', err.message);
+    }
 
+    if (inCooldown) {
       const remaining = formatRemaining(cooldownUntilMs);
       const result = [];
       for (const torrent of torrents) {
         const hash = torrent.infos?.infoHash?.toLowerCase();
-        if (hash && mylistHashes.has(hash)) {
+        const myItem = hash ? mylistByHash.get(hash) : null;
+        if (myItem && myItem.download_finished) {
           torrent.p2pFallback = false;
+          torrent.infoText = '⚡ Cached on TorBox · Ready to stream';
+          result.push(torrent);
+        } else if (myItem) {
+          const pct = normalizeProgressPercent(myItem);
+          const spd = formatBytesSpeed(myItem.download_speed);
+          const dlStats = spd ? `${pct}% · ${spd}` : `${pct}%`;
+          torrent.p2pFallback = true;
+          torrent.infoText = `⬇️ Downloading on TorBox (${dlStats}) · Streaming via P2P`;
           result.push(torrent);
         } else {
           torrent.p2pFallback = true;
@@ -172,8 +197,15 @@ export default class TorboxP2P {
     const cachedTorrents = [];
     for (const torrent of torrents) {
       const hash = torrent.infos?.infoHash?.toLowerCase();
-      const entry = allCached[hash] || (torrent.infos?.infoHash ? allCached[torrent.infos.infoHash] : null);
+      const myItem = hash ? mylistByHash.get(hash) : null;
+      if (myItem && myItem.download_finished) {
+        torrent.p2pFallback = false;
+        torrent.infoText = '⚡ Cached on TorBox · Ready to stream';
+        cachedTorrents.push(torrent);
+        continue;
+      }
 
+      const entry = allCached[hash] || (torrent.infos?.infoHash ? allCached[torrent.infos.infoHash] : null);
       if (entry) {
         let valid = true;
         if (Array.isArray(entry.files) && entry.files.length > 0) {
@@ -184,15 +216,24 @@ export default class TorboxP2P {
         }
         if (valid) {
           torrent.p2pFallback = false;
+          torrent.infoText = '⚡ Cached on TorBox';
           cachedTorrents.push(torrent);
         }
       }
     }
 
-    // Tag all uncached torrents as p2p fallback so the stream renderer uses native infoHash
+    // Tag all uncached torrents as p2p fallback (or show active TorBox download progress)
     for (const torrent of torrents) {
       if (!cachedTorrents.includes(torrent)) {
+        const hash = torrent.infos?.infoHash?.toLowerCase();
+        const myItem = hash ? mylistByHash.get(hash) : null;
         torrent.p2pFallback = true;
+        if (myItem && !myItem.download_finished) {
+          const pct = normalizeProgressPercent(myItem);
+          const spd = formatBytesSpeed(myItem.download_speed);
+          const dlStats = spd ? `${pct}% · ${spd}` : `${pct}%`;
+          torrent.infoText = `⬇️ Downloading on TorBox (${dlStats}) · Streaming via P2P`;
+        }
       }
     }
 
@@ -203,10 +244,13 @@ export default class TorboxP2P {
     try {
       const res = await this.#request('GET', '/torrents/mylist');
       return (res?.data || []).reduce((acc, t) => {
-        acc[t.hash] = {
-          percent: t.progress || (t.download_finished ? 100 : 0),
+        if (!t.hash) return acc;
+        const progressObj = {
+          percent: normalizeProgressPercent(t),
           speed: t.download_speed || 0
         };
+        acc[t.hash] = progressObj;
+        acc[t.hash.toLowerCase()] = progressObj;
         return acc;
       }, {});
     } catch {

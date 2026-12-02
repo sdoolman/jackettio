@@ -250,7 +250,7 @@ async function getTorrents(userConfig, metaInfos, debridInstance){
         }
       
         const progress = await debridInstance.getProgressTorrents(torrents);
-        torrents.forEach(torrent => torrent.progress = progress[torrent.infos.infoHash] || null);
+        torrents.forEach(torrent => torrent.progress = progress[torrent.infos.infoHash] || progress[torrent.infos.infoHash?.toLowerCase()] || null);
 
       }catch(err){
 
@@ -377,7 +377,7 @@ export async function getStreams(userConfig, type, stremioId, publicUrl){
     if(type == 'series' && file.name)rows.push(file.name);
     if(torrent.infoText)rows.push(`ℹ️ ${torrent.infoText}`);
     rows.push([`💾${bytesToSize(file.size || torrent.size)}`, `👥${torrent.seeders}`, `⚙️${torrent.indexerId}`, ...(torrent.languages || []).map(language => language.emoji)].join(' '));
-    if(torrent.progress && !torrent.isCached){
+    if(torrent.progress && !torrent.isCached && !torrent.infoText?.includes('Downloading on TorBox')){
       rows.push(`⬇️ ${torrent.progress.percent}% ${bytesToSize(torrent.progress.speed)}/s`);
     }
     if (userConfig.debridId === 'p2p' || torrent.p2pFallback) {
